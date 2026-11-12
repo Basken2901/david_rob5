@@ -2,12 +2,19 @@
 
 #include <chrono>
 #include <vector>
+#include <string>
 #include <eigen3/Eigen/Dense>
 #include <eigen3/Eigen/Core>
 #include <eigen3/Eigen/Geometry>
 #include <eigen3/Eigen/StdVector>
 #include "rclcpp/rclcpp.hpp"
 #include <sensor_msgs/msg/joint_state.hpp>
+#include "geometry_msgs/msg/pose_stamped.hpp"
+#include <mutex>
+
+#include "kinematics.h"
+
+constexpr std::size_t UR5E_DOF = 6;
 
 enum class TrajectoryMode {
     UNINITIALIZED = -1,
@@ -15,6 +22,7 @@ enum class TrajectoryMode {
     ACTIVE = 1,
     COMPLETED = 2
 };
+
 
 enum class ControlMode {
     SAFETY = 0,
@@ -24,12 +32,9 @@ enum class ControlMode {
     TEST = 4
 };
 
-
-
 struct PGains {
     double Kp = 0.251;
 };
-
 struct ArmState {
     //! Create ros timestamp
     rclcpp::Time timestamp = rclcpp::Time(0, 0);
@@ -81,11 +86,27 @@ struct ScalarPoint {
     double acceleration = 0.0;
 };
 
-class StateManager {
+struct JointState
+{
+    std::array<std::string, UR5E_DOF> names = {
+        "shoulder_pan_joint",
+        "shoulder_lift_joint",
+        "elbow_joint",
+        "wrist_1_joint",
+        "wrist_2_joint",
+        "wrist_3_joint"
+    };
+
+    std::array<double, UR5E_DOF> position{};
+    std::array<double, UR5E_DOF> velocity{};
+    std::array<double, UR5E_DOF> effort{};
+};
+
+class StateManager {    
     public:
         void set_arm_state(const ArmState& new_data);
         ArmState get_arm_state();
-        void set_control_mode(const ControlMode& mode);
+        void set_control_mode(const ControlMode& new_mode);
         ControlMode get_control_mode();
         void setLocalPosition(const Stamped3DVector& position);
         Stamped3DVector getLocalPosition();
@@ -99,6 +120,24 @@ class StateManager {
         Stamped3DVector getGlobalAcceleration();
         void setJointPositions(const sensor_msgs::msg::JointState& msg);
         std::array<double, 6> getJointPositions();
+        void setLeftJointPositions(const sensor_msgs::msg::JointState& msg);
+        std::array<double, 6> getLeftJointPositions();
+        void setRightJointPositions(const sensor_msgs::msg::JointState& msg);
+        std::array<double, 6> getRightJointPositions();
+        void setRightIdleState(Pose right_idle);
+        Pose getRightIdleState();
+        void setLeftIdleState(Pose left_idle);
+        Pose getLeftIdleState();
+        void setLeftTarget(const geometry_msgs::msg::PoseStamped& target);
+        geometry_msgs::msg::PoseStamped getLeftTarget();
+        void setRightTarget(const geometry_msgs::msg::PoseStamped& target);
+        geometry_msgs::msg::PoseStamped getRightTarget();
+        void setVRHeadState(const geometry_msgs::msg::PoseStamped& head_state);
+        geometry_msgs::msg::PoseStamped getVRHeadState();
+        void setLeftGrip(float grip);
+        float getLeftGrip();
+        void setRightGrip(float grip);
+        float getRightGrip();
         
 
     private:
@@ -106,7 +145,7 @@ class StateManager {
         std::mutex arm_state_mutex_;
         ControlMode control_mode_;
         std::mutex control_mode_mutex_;
- 
+
         Stamped3DVector arm_position_;
         std::mutex arm_position_mutex_;
         Stamped3DVector arm_global_position_;
@@ -117,9 +156,30 @@ class StateManager {
         std::mutex arm_global_velocity_mutex_;
         Stamped3DVector arm_global_acceleration_;
         std::mutex arm_global_acceleration_mutex_;
+        std::mutex right_idle_mutex_;
+        Pose right_idle_state;
+        std::mutex left_idle_mutex_;
+        Pose left_idle_state;
+        
 
         std::mutex joint_positions_mutex_;
         std::array<double, 6> joint_positions_{};
+
+        std::mutex left_joint_positions_mutex_;
+        std::array<double, 6> left_joint_positions_{};
+        std::mutex right_joint_positions_mutex_;
+        std::array<double, 6> right_joint_positions_{};
+
+        geometry_msgs::msg::PoseStamped left_target_;
+        std::mutex left_target_mutex_;
+        geometry_msgs::msg::PoseStamped right_target_;
+        std::mutex right_target_mutex_;
+        geometry_msgs::msg::PoseStamped vr_head_state_;
+        std::mutex vr_head_state_mutex_;
+        float left_grip_ = 0.0f;
+        std::mutex left_grip_mutex_;
+        float right_grip_ = 0.0f;
+        std::mutex right_grip_mutex_;
 
         static constexpr std::array<const char*, 6> JOINT_NAMES = {
             "shoulder_pan_joint", "shoulder_lift_joint", "elbow_joint",
