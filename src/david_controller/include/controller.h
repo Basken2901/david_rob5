@@ -19,6 +19,12 @@ struct DlsGains {
 
 enum class RotationMapping { WORLD, TOOL };
 
+struct DlsDiagnostics {
+    double lambda2 = 0.0;
+    double sigma_min = 0.0;
+    double r = 0.0;
+};
+
 class Controller
 {
     public:
@@ -36,7 +42,8 @@ class Controller
         Eigen::Matrix<double, 6, 1> pose_error(const Eigen::Matrix4d& T_current,
                                                    const Eigen::Matrix4d& T_target) const;
         std::array<double, 6> dls_controller(const Eigen::MatrixXd& Jacobian, double sigma_min,
-                                                 const Eigen::Matrix4d& T_current, const Eigen::Matrix4d& T_target);
+                                                 const Eigen::Matrix4d& T_current, const Eigen::Matrix4d& T_target,
+                                                 DlsDiagnostics* diagnostics = nullptr);
         std::array<double, 6> joint_limit_guard(const std::array<double, 6>& q,
                                                 std::array<double, 6> qdot,
                                                 int* limiting_joint = nullptr) const;

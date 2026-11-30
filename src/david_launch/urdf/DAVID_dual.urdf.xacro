@@ -4835,9 +4835,7 @@
         <origin xyz="0 0 0" rpy="-1.570796 0 $(arg right_gripper_yaw)" />
     </joint>
 
-    <!-- Gripper housing envelopes only; fingers are deliberately excluded.
-         Adapter +Y points into the robot, so the housing extends along -Y.
-         Dimensions: width 2.7 cm, mounting-to-finger length 11.5 cm, depth 2 cm. -->
+    <!-- Gripper housing envelopes only, fingers are excluded on purpose. -->
     <link name="left_gripper_collision">
         <collision>
             <geometry><box size="0.027 0.115 0.020" /></geometry>
@@ -4846,7 +4844,7 @@
     <joint name="left_adapter_to_gripper_collision" type="fixed">
         <parent link="part_1" />
         <child link="left_gripper_collision" />
-        <origin xyz="0 -0.0575 0" rpy="0 1.57 0" />
+        <origin xyz="0 -0.0575 0" rpy="0 0 0" />
     </joint>
     <link name="right_gripper_collision">
         <collision>
@@ -4856,7 +4854,7 @@
     <joint name="right_adapter_to_gripper_collision" type="fixed">
         <parent link="part_1_1" />
         <child link="right_gripper_collision" />
-        <origin xyz="0 -0.0575 0" rpy="0 1.57 0" />
+        <origin xyz="0 -0.0575 0" rpy="0 0 0" />
     </joint>
 
     <!-- ======================= Driver: one hardware interface per arm ======================= -->
