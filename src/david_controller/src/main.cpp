@@ -54,6 +54,7 @@ struct Arm {
     std::string name;          // "left" or "right"
     std::string base_frame;    // "left_base" (UR base, not base_link)
     rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr vel_pub;
+    rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr dls_diagnostics_pub;
 
     Eigen::Matrix4d T_world_base = Eigen::Matrix4d::Identity();
     Eigen::Matrix4d T_base_world = Eigen::Matrix4d::Identity();
@@ -159,6 +160,10 @@ class ControlNode : public rclcpp::Node{ //our control_node is derived from the 
             "/left_forward_velocity_controller/commands", 10);
         right_vel_pub_ = create_publisher<std_msgs::msg::Float64MultiArray>(
             "/right_forward_velocity_controller/commands", 10);
+        left_arm_.dls_diagnostics_pub = create_publisher<std_msgs::msg::Float64MultiArray>(
+            "/left/dls_diagnostics", 10);
+        right_arm_.dls_diagnostics_pub = create_publisher<std_msgs::msg::Float64MultiArray>(
+            "/right/dls_diagnostics", 10);
 
         left_arm_.controller_to_tool  = make_controller_to_tool("left");
         right_arm_.controller_to_tool = make_controller_to_tool("right");
@@ -507,8 +512,17 @@ class ControlNode : public rclcpp::Node{ //our control_node is derived from the 
             const SingularityInfo info  = singularity_prevention.compute_singularity_info(J);
         
             int limiting = -1;
+            DlsDiagnostics diagnostics;
             const auto qdot = controller.joint_limit_guard(
-                q.theta, controller.dls_controller(J, info.sigma_min, target_current, target_base), &limiting);
+                q.theta, controller.dls_controller(J, info.sigma_min, target_current, target_base,
+                                                  &diagnostics), &limiting);
+            std_msgs::msg::Float64MultiArray diagnostics_msg;
+            diagnostics_msg.layout.dim.resize(1);
+            diagnostics_msg.layout.dim[0].label = "lambda2,sigma_min,r";
+            diagnostics_msg.layout.dim[0].size = 3;
+            diagnostics_msg.layout.dim[0].stride = 3;
+            diagnostics_msg.data = {diagnostics.lambda2, diagnostics.sigma_min, diagnostics.r};
+            arm.dls_diagnostics_pub->publish(diagnostics_msg);
             if (limiting >= 0)
                 RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000,
                     "%s: joint %d is at %.0f deg, close to its limit. Slowing/stopped: rotate back the other way",

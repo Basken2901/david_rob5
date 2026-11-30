@@ -80,7 +80,8 @@ Eigen::Matrix<double, 6, 1> Controller::pose_error(const Eigen::Matrix4d& T_curr
 }
 
 std::array<double, 6> Controller::dls_controller(const Eigen::MatrixXd& J, double sigma_min,
-                                                 const Eigen::Matrix4d& T_current, const Eigen::Matrix4d& T_target)
+                                                 const Eigen::Matrix4d& T_current, const Eigen::Matrix4d& T_target,
+                                                 DlsDiagnostics* diagnostics)
 {
     // 1) error -> desired twist (cap the length, keep the direction)
     const Eigen::Matrix<double, 6, 1> error_vector = pose_error(T_current, T_target);
@@ -93,10 +94,12 @@ std::array<double, 6> Controller::dls_controller(const Eigen::MatrixXd& J, doubl
 
     // 2) variable damping: 0 when sigma_min >= eps, rises to lambda_max at sigma_min = 0
     double lambda2 = 0.0;
+    const double r = sigma_min / dls_.eps;
     if (sigma_min < dls_.eps) {
-        const double r = sigma_min / dls_.eps;
         lambda2 = (1.0 - r * r) * dls_.lambda_max * dls_.lambda_max;
     }
+    if (diagnostics)
+        *diagnostics = DlsDiagnostics{lambda2, sigma_min, r};
 
     // 3) qdot = J^T (J J^T + lambda^2 I)^-1 twist  -> solve, never invert
     const Eigen::Matrix<double, 6, 6> A =
