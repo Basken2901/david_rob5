@@ -2,6 +2,7 @@
 build/
 log/
 install/
+rosbags/
 
 # Colcon metadata
 .colcon/
