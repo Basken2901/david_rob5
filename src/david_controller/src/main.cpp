@@ -63,6 +63,8 @@ struct Arm {
 
     std::optional<Eigen::Matrix4d> target_world;   
     std::optional<Eigen::Matrix4d> last_valid;  
+    std::optional<Eigen::Matrix4d> smoothed_target; //TEST
+    rclcpp::Time smoothed_last_tick{0, 0, RCL_ROS_TIME};
 
     PathPlanner planner;
     StateManager state_manager;
@@ -130,6 +132,7 @@ class ControlNode : public rclcpp::Node{ //our control_node is derived from the 
         this->declare_parameter<std::vector<double>>("right_controller_twist_axis", {0.0, 0.0, -1.0});
         this->declare_parameter<double>("left_tool_twist_offset_deg",  0.0);
         this->declare_parameter<double>("right_tool_twist_offset_deg", 0.0);
+        this->declare_parameter<double>("target_smoothing_tau", 0.1);
         
         p_gains.Kp = this->get_parameter("p_controller.kp").as_double();
         dms_threshold = this->get_parameter("dms_threshold").as_double();
@@ -138,6 +141,7 @@ class ControlNode : public rclcpp::Node{ //our control_node is derived from the 
         dh_.d[5] = 0.0996 + this->get_parameter("tool_offset_z").as_double(); 
         rotation_mapping_ = this->get_parameter("rotation_mapping").as_string() == "world"
                                 ? RotationMapping::WORLD : RotationMapping::TOOL;
+        target_smoothing_tau_ = this->get_parameter("target_smoothing_tau").as_double();
 
         std::cout << "Controller Gains = " << p_gains.Kp << std::endl;
         std::cout << "Dead Man Switch Threshold = " << dms_threshold << std::endl;
@@ -255,6 +259,7 @@ class ControlNode : public rclcpp::Node{ //our control_node is derived from the 
         RotationMapping rotation_mapping_ = RotationMapping::TOOL;
         double dms_threshold;
         bool s_move_was_active_ = false;
+        double target_smoothing_tau_ = 0.1; //TEST
 
         //-----------Publishers and subcribers-----------
         rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr left_vel_pub_;
@@ -501,12 +506,32 @@ class ControlNode : public rclcpp::Node{ //our control_node is derived from the 
             publishMotionVelocity(arm, cmd);
             return true;
         }
+        static void smooth_toward(Eigen::Matrix4d& S, const Eigen::Matrix4d& T, double dt, double tau)
+        {
+            const double alpha = tau > 0.0 ? 1.0 - std::exp(-dt / tau) : 1.0;
+            S.block<3,1>(0,3) += alpha * (T.block<3,1>(0,3) - S.block<3,1>(0,3));
+            const Eigen::Matrix3d Rs = S.block<3,3>(0,0);
+            const Eigen::Matrix3d Rt = T.block<3,3>(0,0);
+            const Eigen::Quaterniond qs(Rs), qt(Rt);
+            S.block<3,3>(0,0) = qs.slerp(alpha, qt).normalized().toRotationMatrix();
+        }
 
         void compute_dls_publisher(Arm& arm, const TempJoint& q)
         {
             if (!arm.target_world) { publishZero(arm); return; }
-        
-            const Eigen::Matrix4d target_base = arm.T_base_world * *arm.target_world;   
+
+
+            // VR poses arrive in jumps (~15 Hz); the DLS chases a target that slides instead -----------NEW TEST
+            const rclcpp::Time now = this->now();
+            if (!arm.smoothed_target) {
+                arm.smoothed_target = arm.target_world;          // start exactly on the target, no jump
+            } else {
+                const double dt = std::clamp((now - arm.smoothed_last_tick).seconds(), 0.0, 0.1);
+                smooth_toward(*arm.smoothed_target, *arm.target_world, dt, target_smoothing_tau_);
+            }
+            arm.smoothed_last_tick = now;
+            //---------------------------TEST ^
+            const Eigen::Matrix4d target_base = arm.T_base_world * *arm.smoothed_target;  
             const Eigen::Matrix4d target_current = forward_kinematics.forward_kinematics_matrix(dh_, q);
             const Eigen::MatrixXd J     = singularity_prevention.jacobian_computation(dh_, q);
             const SingularityInfo info  = singularity_prevention.compute_singularity_info(J);
@@ -563,7 +588,8 @@ class ControlNode : public rclcpp::Node{ //our control_node is derived from the 
             const TempJoint goal{target.q};
             arm.trajectory_goal_world = arm.T_world_base * forward_kinematics.forward_kinematics_matrix(dh_, goal);
 
-            arm.target_world.reset();      // no Cartesian target while the joint trajectory runs
+            arm.target_world.reset();  
+            arm.smoothed_target.reset();    // no Cartesian target while the joint trajectory runs
             arm.last_valid.reset();
             arm.clutch.engaged = false;    // a VR latch from before the move no longer matches the arm
             arm.trajectory_t = 0.0;
@@ -604,6 +630,7 @@ class ControlNode : public rclcpp::Node{ //our control_node is derived from the 
         {
             arm.trajectory_mode = TrajectoryMode::INACTIVE;
             arm.target_world = arm.T_world_base * forward_kinematics.forward_kinematics_matrix(dh_, q);
+            arm.smoothed_target.reset();
             arm.last_valid = arm.target_world;
             publishZero(arm);
         }
@@ -712,6 +739,7 @@ class ControlNode : public rclcpp::Node{ //our control_node is derived from the 
                 arm.clutch.engaged = false;
                 arm.target_world = arm.T_world_base *
                        forward_kinematics.forward_kinematics_matrix(dh_, q);
+                arm.smoothed_target.reset();
                 publishZero(arm);
                 return;
 
@@ -727,17 +755,17 @@ class ControlNode : public rclcpp::Node{ //our control_node is derived from the 
                                                         rotation_mapping_);
             compute_dls_publisher(arm, q);
             
-            if ((this->now() - arm.last_log).seconds() >= 0.5) {
-                arm.last_log = this->now();
-                
-                const Eigen::Matrix3d R_hand = arm.clutch.C0.block<3,3>(0,0).transpose() * C.block<3,3>(0,0);
-                const Eigen::AngleAxisd hand(R_hand);
-                RCLCPP_INFO(get_logger(),
-                    "%s: dms=%.2f fresh=%d engaged=%d target=(%.3f, %.3f, %.3f) | hand turned %.0f deg about controller axis [%.2f, %.2f, %.2f]",
-                    arm.name.c_str(), dms, fresh, arm.clutch.engaged,
-                    (*arm.target_world)(0,3), (*arm.target_world)(1,3), (*arm.target_world)(2,3),
-                    hand.angle() * 180.0 / M_PI, hand.axis().x(), hand.axis().y(), hand.axis().z());
-            }
+            //if ((this->now() - arm.last_log).seconds() >= 0.5) {
+            //    arm.last_log = this->now();
+            //    
+            //    const Eigen::Matrix3d R_hand = arm.clutch.C0.block<3,3>(0,0).transpose() * C.block<3,3>(0,0);
+            //    const Eigen::AngleAxisd hand(R_hand);
+            //    RCLCPP_INFO(get_logger(),
+            //        "%s: dms=%.2f fresh=%d engaged=%d target=(%.3f, %.3f, %.3f) | hand turned %.0f deg about controller axis [%.2f, %.2f, %.2f]",
+            //        arm.name.c_str(), dms, fresh, arm.clutch.engaged,
+            //        (*arm.target_world)(0,3), (*arm.target_world)(1,3), (*arm.target_world)(2,3),
+            //        hand.angle() * 180.0 / M_PI, hand.axis().x(), hand.axis().y(), hand.axis().z());
+            //}
         }
         //------------------------------------Control loop----------------------------
 
@@ -749,7 +777,7 @@ class ControlNode : public rclcpp::Node{ //our control_node is derived from the 
                     control_timer.reset();
                 }
                 control_timer = this->create_wall_timer(
-                    std::chrono::milliseconds(50),  //200 Hz
+                    std::chrono::milliseconds(5),  //200 Hz
                     [this]() {control_loop();}
                 );
             
@@ -766,6 +794,9 @@ class ControlNode : public rclcpp::Node{ //our control_node is derived from the 
                 for (Arm* arm : {&left_arm_, &right_arm_})
                 {
                     arm->target_world.reset();
+                    left_arm_.smoothed_target.reset();                  // add
+                    right_arm_.smoothed_target.reset();         
+                    arm->smoothed_target.reset();
                     arm->last_valid.reset();
                     arm->clutch.engaged = false;
                     arm->trajectory_mode = TrajectoryMode::INACTIVE;
