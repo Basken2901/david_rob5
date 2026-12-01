@@ -23,5 +23,7 @@ __pycache__/
 *.swo
 *~
 
+rosbag/
+
 # Agent files
 AGENTS.md
