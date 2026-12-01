@@ -286,7 +286,9 @@ class ControlNode : public rclcpp::Node{ //our control_node is derived from the 
         std::atomic<bool> joint_positions_received_{false}; //To wait until joint angles arrive
         rclcpp::Time last_joint_update_{0, 0, RCL_ROS_TIME}; //for safety
         bool target_initialized_ = false;
-        static constexpr double STEP = 0.005;
+        static constexpr std::chrono::milliseconds CONTROL_PERIOD{2};   
+        static constexpr double JOG_SPEED = 0.1;                         // m/s while a key is held, same feel as before
+        static constexpr double STEP = JOG_SPEED * std::chrono::duration<double>(CONTROL_PERIOD).count();
 
         
 
@@ -776,10 +778,7 @@ class ControlNode : public rclcpp::Node{ //our control_node is derived from the 
                     control_timer->cancel();
                     control_timer.reset();
                 }
-                control_timer = this->create_wall_timer(
-                    std::chrono::milliseconds(5),  //200 Hz
-                    [this]() {control_loop();}
-                );
+                control_timer = this->create_wall_timer(CONTROL_PERIOD, [this]() { control_loop(); });
             
         }
 
