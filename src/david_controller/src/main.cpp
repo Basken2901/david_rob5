@@ -81,6 +81,8 @@ struct Arm {
     bool gripper_closed = false;
     bool prev_trigger = false;
 
+    
+
 
     
 };
@@ -261,6 +263,8 @@ class ControlNode : public rclcpp::Node{ //our control_node is derived from the 
         bool s_move_was_active_ = false;
         double target_smoothing_tau_ = 0.1; //TEST
 
+        builtin_interfaces::msg::Time last_joint_stamp_; //for delay measurement
+
         //-----------Publishers and subcribers-----------
         rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr left_vel_pub_;
         rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr right_vel_pub_;
@@ -307,6 +311,8 @@ class ControlNode : public rclcpp::Node{ //our control_node is derived from the 
             sensor_msgs::msg::JointState right_msg;
             left_msg.header = msg.header;
             right_msg.header = msg.header;
+
+            last_joint_stamp_ = msg.header.stamp; //for delay measurement
 
             constexpr std::string_view LEFT_PREFIX = "left_";
             constexpr std::string_view RIGHT_PREFIX = "right_";
@@ -540,9 +546,15 @@ class ControlNode : public rclcpp::Node{ //our control_node is derived from the 
         
             int limiting = -1;
             DlsDiagnostics diagnostics;
-            const auto qdot = controller.joint_limit_guard(
-                q.theta, controller.dls_controller(J, info.sigma_min, target_current, target_base,
-                                                  &diagnostics), &limiting);
+            //const auto qdot = controller.joint_limit_guard(
+            //    q.theta, controller.dls_controller(J, info.sigma_min, target_current, target_base,
+            //                                  &diagnostics), &limiting);
+
+            const auto qdot_raw = controller.dls_controller(J, info.sigma_min, target_current, 
+                                            target_base, &diagnostics);
+
+            const auto qdot = controller.joint_limit_guard(q.theta, qdot_raw, &limiting);
+            
             std_msgs::msg::Float64MultiArray diagnostics_msg;
             diagnostics_msg.layout.dim.resize(1);
             diagnostics_msg.layout.dim[0].label = "lambda2,sigma_min,r";
@@ -557,7 +569,11 @@ class ControlNode : public rclcpp::Node{ //our control_node is derived from the 
         
             std_msgs::msg::Float64MultiArray cmd;
             cmd.data.assign(qdot.begin(), qdot.end());
-            publishMotionVelocity(arm, cmd);
+            publishMotionVelocity(arm, cmd);   // time stamp here markus--
+
+            rclcpp::Duration latency =
+                now() - rclcpp::Time(last_joint_stamp_, get_clock()->get_clock_type());
+            std::cout << "hw stamp -> command published: " << latency.nanoseconds() / 1e6 << " ms" << std::endl;
         }
 
         void track_target(Arm& arm, const TempJoint& q){
