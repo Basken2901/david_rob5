@@ -8,6 +8,9 @@
 #include <cstdio>
 #include <optional> 
 
+#include <fstream>
+#include <iomanip>
+
 #include <array>
 #include <algorithm>
 #include <mutex>
@@ -204,8 +207,10 @@ class ControlNode : public rclcpp::Node{ //our control_node is derived from the 
             vr_grip_callback(*msg);
         });
 
-
-
+        latency_csv_.open("/home/gr141/ROB5/david_rob5/latency.csv");
+        latency_csv_ << std::fixed << std::setprecision(3);
+        latency_csv_ << "time_s,arm,latency_ms\n";
+            
         start_time_ = this->now();
         start_control_loop();
         rclcpp::contexts::get_global_default_context()->add_pre_shutdown_callback(
@@ -264,6 +269,7 @@ class ControlNode : public rclcpp::Node{ //our control_node is derived from the 
         double target_smoothing_tau_ = 0.1; //TEST
 
         builtin_interfaces::msg::Time last_joint_stamp_; //for delay measurement
+        std::ofstream latency_csv_;
 
         //-----------Publishers and subcribers-----------
         rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr left_vel_pub_;
@@ -571,9 +577,13 @@ class ControlNode : public rclcpp::Node{ //our control_node is derived from the 
             cmd.data.assign(qdot.begin(), qdot.end());
             publishMotionVelocity(arm, cmd);   // time stamp here markus--
 
-            rclcpp::Duration latency =
-                this->now() - rclcpp::Time(last_joint_stamp_, get_clock()->get_clock_type());
-            std::cout << "hw stamp -> command published: " << latency.nanoseconds() / 1e6 << " ms" << std::endl;
+            const rclcpp::Time t_end = this->now();
+            const rclcpp::Duration latency =
+                t_end - rclcpp::Time(last_joint_stamp_, get_clock()->get_clock_type());
+
+            latency_csv_ << (t_end - start_time_).seconds() << ','
+                         << arm.name << ','
+                         << latency.nanoseconds() / 1e6 << '\n';
         }
 
         void track_target(Arm& arm, const TempJoint& q){
