@@ -187,7 +187,7 @@ class ControlNode : public rclcpp::Node{ //our control_node is derived from the 
         right_arm_.name = "right";
         right_arm_.base_frame = "right_base";
         right_arm_.vel_pub = right_vel_pub_;
-
+	right_arm_.planner.set_limits(0.4, 0.2, 1.0);
         //Subscribers
         joint_sub_ = this->create_subscription<sensor_msgs::msg::JointState>(
         "/joint_states", 10,
@@ -572,7 +572,7 @@ class ControlNode : public rclcpp::Node{ //our control_node is derived from the 
             publishMotionVelocity(arm, cmd);   // time stamp here markus--
 
             rclcpp::Duration latency =
-                now() - rclcpp::Time(last_joint_stamp_, get_clock()->get_clock_type());
+                this->now() - rclcpp::Time(last_joint_stamp_, get_clock()->get_clock_type());
             std::cout << "hw stamp -> command published: " << latency.nanoseconds() / 1e6 << " ms" << std::endl;
         }
 
@@ -862,9 +862,21 @@ class ControlNode : public rclcpp::Node{ //our control_node is derived from the 
                         }
 
                         // Follow the joint trajectories. An arm that finished first keeps holding its end point.
-                        if (follow_joint_trajectory(left_arm_,  left_q))  left_arm_.trajectory_mode  = TrajectoryMode::COMPLETED;
-                        if (follow_joint_trajectory(right_arm_, right_q)) right_arm_.trajectory_mode = TrajectoryMode::COMPLETED;
+                        // The arm with the longest move goes first; the other holds still and starts when it is done
+const bool left_first = left_arm_.planner.get_total_time() >= right_arm_.planner.get_total_time();
+Arm& first  = left_first ? left_arm_  : right_arm_;
+Arm& second = left_first ? right_arm_ : left_arm_;
+const TempJoint& first_q  = left_first ? left_q  : right_q;
+const TempJoint& second_q = left_first ? right_q : left_q;
 
+if (follow_joint_trajectory(first, first_q)) first.trajectory_mode = TrajectoryMode::COMPLETED;
+
+if (first.trajectory_mode == TrajectoryMode::COMPLETED) {
+    if (follow_joint_trajectory(second, second_q)) second.trajectory_mode = TrajectoryMode::COMPLETED;
+} else {
+    second.trajectory_last_tick = this->now();   // clock stays at 0 until it is this arm's turn
+    publishZero(second);                         // hold still instead of repeating an old command
+}
                         if (left_arm_.trajectory_mode  == TrajectoryMode::COMPLETED &&
                             right_arm_.trajectory_mode == TrajectoryMode::COMPLETED)
                         {
@@ -875,7 +887,7 @@ class ControlNode : public rclcpp::Node{ //our control_node is derived from the 
                                 arm->trajectory_mode = TrajectoryMode::INACTIVE;
                             }
                             RCLCPP_INFO(get_logger(), "Both arms are home");
-                            state_manager.set_control_mode(ControlMode::STARTUP);
+                            state_manager.set_control_mode(ControlMode::OPERATION);
                         }
                     break;
                     }

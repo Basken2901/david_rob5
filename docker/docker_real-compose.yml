@@ -13,7 +13,6 @@ services:
     device_cgroup_rules:
       - 'c 81:* rwm'                # /dev/video* (V4L2)
       - 'c 189:* rwm'               # /dev/bus/usb/*
->>>>>>> f1c8c568467579e320dd305302cda1e0bfb9120e
     environment:
       - DISPLAY=${DISPLAY}
       - XAUTHORITY=/tmp/.docker.xauth 
