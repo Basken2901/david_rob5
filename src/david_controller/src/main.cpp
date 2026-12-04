@@ -75,6 +75,7 @@ struct Arm {
     double trajectory_t = 0.0;                                     // trajectory clock (s), slowed down with the clearance scale
     rclcpp::Time trajectory_last_tick{0, 0, RCL_ROS_TIME};
     Eigen::Matrix4d trajectory_goal_world = Eigen::Matrix4d::Identity();   // Cartesian goal, handed to TEST mode when done
+    double positioning_time = 0.0;
 
     Clutch clutch;
     rclcpp::Time last_log{0, 0, RCL_ROS_TIME};
@@ -601,6 +602,7 @@ class ControlNode : public rclcpp::Node{ //our control_node is derived from the 
                     arm.name.c_str(), target.name.c_str());
                 return false;
             }
+            arm.positioning_time = arm.planner.calculateDuration(q.theta, target.q, 3);
 
             int biggest_joint = 0;
             for (int i = 1; i < 6; ++i)

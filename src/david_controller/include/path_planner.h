@@ -48,7 +48,8 @@ class PathPlanner
       // One 7th order polynomial per joint from q_start to q_end, ending at rest
       bool generate_trajectory(const JointArray& q_start, const JointArray& q_end,
                                const JointArray& qd_start = {}, const JointArray& qdd_start = {});
-      double calculateDuration(const JointArray& q_start, const JointArray& q_end) const;
+      double calculateDuration(const JointArray& q_start, const JointArray& q_end,
+                         std::size_t joint_count = UR5E_DOF) const;
       ScalarPoint evaluate_polynomial(const std::vector<double>& coefficient, double time) const;
       JointTrajectoryPoint get_trajectory_point(double time) const;   // time is clamped to [0, total_time]
 
