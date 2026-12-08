@@ -95,7 +95,7 @@ def generate_launch_description():
         "left_speed_scaling_state_broadcaster",
         "right_speed_scaling_state_broadcaster",
         "left_forward_velocity_controller",
-        "right_forward_velocity_controller",
+        "right_forward_velocity_controller",    
     ])
 
     # ---------- 5. per-arm helpers (real robot / URSim only) ----------

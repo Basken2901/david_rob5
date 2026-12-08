@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <iomanip>
+#include <sstream>
 #include <utility>
 
 #include <moveit/collision_detection/collision_env.hpp>
@@ -33,6 +35,8 @@ constexpr auto MAX_CHECK_AGE = std::chrono::milliseconds(100);
 
 ArmClearanceChecker::ArmClearanceChecker(rclcpp::Node& node) : node_(node)
 {
+    clearance_pub_ = node_.create_publisher<std_msgs::msg::String>("/arm_clearance", 10);
+
     for (const char* prefix : ARM_PREFIXES)
     {
         for (const char* joint : ARM_JOINTS)
@@ -193,7 +197,21 @@ void ArmClearanceChecker::check_clearance(
         return;
     }
 
-    if (result.collision || closest.distance <= MIN_CLEARANCE_METERS)
+    // Publish valid measurements even when the clearance blocks motion.
+    const bool blocked = result.collision || closest.distance <= MIN_CLEARANCE_METERS;
+    const double measured_scale = blocked ? 0.0
+        : (closest.distance < SLOW_CLEARANCE_METERS ? SLOW_VELOCITY_SCALE : 1.0);
+    std::ostringstream text;
+    text << std::fixed << std::setprecision(2)
+         << closest.distance * 100.0 << " cm between "
+         << closest.link_names[0] << " and " << closest.link_names[1]
+         << " | status: " << (blocked ? "BLOCKED" : (measured_scale < 1.0 ? "SLOWED" : "CLEAR"))
+         << " | velocity scale: " << measured_scale;
+    std_msgs::msg::String clearance_msg;
+    clearance_msg.data = text.str();
+    clearance_pub_->publish(clearance_msg);
+
+    if (blocked)
     {
         RCLCPP_WARN_THROTTLE(node_.get_logger(), *node_.get_clock(), 1000,
                     "Motion blocked: %.2f cm between %s and %s (minimum %.2f cm)",

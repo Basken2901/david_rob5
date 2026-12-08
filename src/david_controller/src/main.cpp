@@ -8,6 +8,9 @@
 #include <cstdio>
 #include <optional> 
 
+#include <fstream>
+#include <iomanip>
+
 #include <array>
 #include <algorithm>
 #include <mutex>
@@ -54,6 +57,7 @@ struct Arm {
     std::string name;          // "left" or "right"
     std::string base_frame;    // "left_base" (UR base, not base_link)
     rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr vel_pub;
+    rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr dls_diagnostics_pub;
 
     Eigen::Matrix4d T_world_base = Eigen::Matrix4d::Identity();
     Eigen::Matrix4d T_base_world = Eigen::Matrix4d::Identity();
@@ -62,6 +66,8 @@ struct Arm {
 
     std::optional<Eigen::Matrix4d> target_world;   
     std::optional<Eigen::Matrix4d> last_valid;  
+    std::optional<Eigen::Matrix4d> smoothed_target; //TEST
+    rclcpp::Time smoothed_last_tick{0, 0, RCL_ROS_TIME};
 
     PathPlanner planner;
     StateManager state_manager;
@@ -69,6 +75,7 @@ struct Arm {
     double trajectory_t = 0.0;                                     // trajectory clock (s), slowed down with the clearance scale
     rclcpp::Time trajectory_last_tick{0, 0, RCL_ROS_TIME};
     Eigen::Matrix4d trajectory_goal_world = Eigen::Matrix4d::Identity();   // Cartesian goal, handed to TEST mode when done
+    double positioning_distance = 0.0;
 
     Clutch clutch;
     rclcpp::Time last_log{0, 0, RCL_ROS_TIME};
@@ -77,6 +84,8 @@ struct Arm {
     rclcpp::Client<ur_msgs::srv::SetIO>::SharedPtr io_client;
     bool gripper_closed = false;
     bool prev_trigger = false;
+
+    
 
 
     
@@ -129,6 +138,7 @@ class ControlNode : public rclcpp::Node{ //our control_node is derived from the 
         this->declare_parameter<std::vector<double>>("right_controller_twist_axis", {0.0, 0.0, -1.0});
         this->declare_parameter<double>("left_tool_twist_offset_deg",  0.0);
         this->declare_parameter<double>("right_tool_twist_offset_deg", 0.0);
+        this->declare_parameter<double>("target_smoothing_tau", 0.1);
         
         p_gains.Kp = this->get_parameter("p_controller.kp").as_double();
         dms_threshold = this->get_parameter("dms_threshold").as_double();
@@ -137,6 +147,7 @@ class ControlNode : public rclcpp::Node{ //our control_node is derived from the 
         dh_.d[5] = 0.0996 + this->get_parameter("tool_offset_z").as_double(); 
         rotation_mapping_ = this->get_parameter("rotation_mapping").as_string() == "world"
                                 ? RotationMapping::WORLD : RotationMapping::TOOL;
+        target_smoothing_tau_ = this->get_parameter("target_smoothing_tau").as_double();
 
         std::cout << "Controller Gains = " << p_gains.Kp << std::endl;
         std::cout << "Dead Man Switch Threshold = " << dms_threshold << std::endl;
@@ -159,6 +170,10 @@ class ControlNode : public rclcpp::Node{ //our control_node is derived from the 
             "/left_forward_velocity_controller/commands", 10);
         right_vel_pub_ = create_publisher<std_msgs::msg::Float64MultiArray>(
             "/right_forward_velocity_controller/commands", 10);
+        left_arm_.dls_diagnostics_pub = create_publisher<std_msgs::msg::Float64MultiArray>(
+            "/left/dls_diagnostics", 10);
+        right_arm_.dls_diagnostics_pub = create_publisher<std_msgs::msg::Float64MultiArray>(
+            "/right/dls_diagnostics", 10);
 
         left_arm_.controller_to_tool  = make_controller_to_tool("left");
         right_arm_.controller_to_tool = make_controller_to_tool("right");
@@ -176,7 +191,7 @@ class ControlNode : public rclcpp::Node{ //our control_node is derived from the 
         right_arm_.name = "right";
         right_arm_.base_frame = "right_base";
         right_arm_.vel_pub = right_vel_pub_;
-
+	right_arm_.planner.set_limits(0.4, 0.2, 1.0);
         //Subscribers
         joint_sub_ = this->create_subscription<sensor_msgs::msg::JointState>(
         "/joint_states", 10,
@@ -193,8 +208,10 @@ class ControlNode : public rclcpp::Node{ //our control_node is derived from the 
             vr_grip_callback(*msg);
         });
 
-
-
+        latency_csv_.open("/home/gr141/ROB5/david_rob5/latency.csv");
+        latency_csv_ << std::fixed << std::setprecision(3);
+        latency_csv_ << "time_s,arm,latency_ms\n";
+            
         start_time_ = this->now();
         start_control_loop();
         rclcpp::contexts::get_global_default_context()->add_pre_shutdown_callback(
@@ -250,6 +267,10 @@ class ControlNode : public rclcpp::Node{ //our control_node is derived from the 
         RotationMapping rotation_mapping_ = RotationMapping::TOOL;
         double dms_threshold;
         bool s_move_was_active_ = false;
+        double target_smoothing_tau_ = 0.1; //TEST
+
+        builtin_interfaces::msg::Time last_joint_stamp_; //for delay measurement
+        std::ofstream latency_csv_;
 
         //-----------Publishers and subcribers-----------
         rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr left_vel_pub_;
@@ -276,7 +297,9 @@ class ControlNode : public rclcpp::Node{ //our control_node is derived from the 
         std::atomic<bool> joint_positions_received_{false}; //To wait until joint angles arrive
         rclcpp::Time last_joint_update_{0, 0, RCL_ROS_TIME}; //for safety
         bool target_initialized_ = false;
-        static constexpr double STEP = 0.005;
+        static constexpr std::chrono::milliseconds CONTROL_PERIOD{2};   
+        static constexpr double JOG_SPEED = 0.1;                         // m/s while a key is held, same feel as before
+        static constexpr double STEP = JOG_SPEED * std::chrono::duration<double>(CONTROL_PERIOD).count();
 
         
 
@@ -295,6 +318,8 @@ class ControlNode : public rclcpp::Node{ //our control_node is derived from the 
             sensor_msgs::msg::JointState right_msg;
             left_msg.header = msg.header;
             right_msg.header = msg.header;
+
+            last_joint_stamp_ = msg.header.stamp; //for delay measurement
 
             constexpr std::string_view LEFT_PREFIX = "left_";
             constexpr std::string_view RIGHT_PREFIX = "right_";
@@ -496,19 +521,54 @@ class ControlNode : public rclcpp::Node{ //our control_node is derived from the 
             publishMotionVelocity(arm, cmd);
             return true;
         }
+        static void smooth_toward(Eigen::Matrix4d& S, const Eigen::Matrix4d& T, double dt, double tau)
+        {
+            const double alpha = tau > 0.0 ? 1.0 - std::exp(-dt / tau) : 1.0;
+            S.block<3,1>(0,3) += alpha * (T.block<3,1>(0,3) - S.block<3,1>(0,3));
+            const Eigen::Matrix3d Rs = S.block<3,3>(0,0);
+            const Eigen::Matrix3d Rt = T.block<3,3>(0,0);
+            const Eigen::Quaterniond qs(Rs), qt(Rt);
+            S.block<3,3>(0,0) = qs.slerp(alpha, qt).normalized().toRotationMatrix();
+        }
 
         void compute_dls_publisher(Arm& arm, const TempJoint& q)
         {
             if (!arm.target_world) { publishZero(arm); return; }
-        
-            const Eigen::Matrix4d target_base = arm.T_base_world * *arm.target_world;   
+
+
+            // VR poses arrive in jumps (~15 Hz); the DLS chases a target that slides instead -----------NEW TEST
+            const rclcpp::Time now = this->now();
+            if (!arm.smoothed_target) {
+                arm.smoothed_target = arm.target_world;          // start exactly on the target, no jump
+            } else {
+                const double dt = std::clamp((now - arm.smoothed_last_tick).seconds(), 0.0, 0.1);
+                smooth_toward(*arm.smoothed_target, *arm.target_world, dt, target_smoothing_tau_);
+            }
+            arm.smoothed_last_tick = now;
+            //---------------------------TEST ^
+            const Eigen::Matrix4d target_base = arm.T_base_world * *arm.smoothed_target;  
             const Eigen::Matrix4d target_current = forward_kinematics.forward_kinematics_matrix(dh_, q);
             const Eigen::MatrixXd J     = singularity_prevention.jacobian_computation(dh_, q);
             const SingularityInfo info  = singularity_prevention.compute_singularity_info(J);
         
             int limiting = -1;
-            const auto qdot = controller.joint_limit_guard(
-                q.theta, controller.dls_controller(J, info.sigma_min, target_current, target_base), &limiting);
+            DlsDiagnostics diagnostics;
+            //const auto qdot = controller.joint_limit_guard(
+            //    q.theta, controller.dls_controller(J, info.sigma_min, target_current, target_base,
+            //                                  &diagnostics), &limiting);
+
+            const auto qdot_raw = controller.dls_controller(J, info.sigma_min, target_current, 
+                                            target_base, &diagnostics);
+
+            const auto qdot = controller.joint_limit_guard(q.theta, qdot_raw, &limiting);
+            
+            std_msgs::msg::Float64MultiArray diagnostics_msg;
+            diagnostics_msg.layout.dim.resize(1);
+            diagnostics_msg.layout.dim[0].label = "lambda2,sigma_min,r";
+            diagnostics_msg.layout.dim[0].size = 3;
+            diagnostics_msg.layout.dim[0].stride = 3;
+            diagnostics_msg.data = {diagnostics.lambda2, diagnostics.sigma_min, diagnostics.r};
+            arm.dls_diagnostics_pub->publish(diagnostics_msg);
             if (limiting >= 0)
                 RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000,
                     "%s: joint %d is at %.0f deg, close to its limit. Slowing/stopped: rotate back the other way",
@@ -516,7 +576,15 @@ class ControlNode : public rclcpp::Node{ //our control_node is derived from the 
         
             std_msgs::msg::Float64MultiArray cmd;
             cmd.data.assign(qdot.begin(), qdot.end());
-            publishMotionVelocity(arm, cmd);
+            publishMotionVelocity(arm, cmd);   // time stamp here markus--
+
+            const rclcpp::Time t_end = this->now();
+            const rclcpp::Duration latency =
+                t_end - rclcpp::Time(last_joint_stamp_, get_clock()->get_clock_type());
+
+            latency_csv_ << (t_end - start_time_).seconds() << ','
+                         << arm.name << ','
+                         << latency.nanoseconds() / 1e6 << '\n';
         }
 
         void track_target(Arm& arm, const TempJoint& q){
@@ -534,6 +602,9 @@ class ControlNode : public rclcpp::Node{ //our control_node is derived from the 
                     arm.name.c_str(), target.name.c_str());
                 return false;
             }
+            arm.positioning_distance = 0.0;
+            for (int i = 0; i < 3; ++i)
+                arm.positioning_distance = std::max(arm.positioning_distance, std::fabs(target.q[i] - q.theta[i]));
 
             int biggest_joint = 0;
             for (int i = 1; i < 6; ++i)
@@ -549,7 +620,8 @@ class ControlNode : public rclcpp::Node{ //our control_node is derived from the 
             const TempJoint goal{target.q};
             arm.trajectory_goal_world = arm.T_world_base * forward_kinematics.forward_kinematics_matrix(dh_, goal);
 
-            arm.target_world.reset();      // no Cartesian target while the joint trajectory runs
+            arm.target_world.reset();  
+            arm.smoothed_target.reset();    // no Cartesian target while the joint trajectory runs
             arm.last_valid.reset();
             arm.clutch.engaged = false;    // a VR latch from before the move no longer matches the arm
             arm.trajectory_t = 0.0;
@@ -590,6 +662,7 @@ class ControlNode : public rclcpp::Node{ //our control_node is derived from the 
         {
             arm.trajectory_mode = TrajectoryMode::INACTIVE;
             arm.target_world = arm.T_world_base * forward_kinematics.forward_kinematics_matrix(dh_, q);
+            arm.smoothed_target.reset();
             arm.last_valid = arm.target_world;
             publishZero(arm);
         }
@@ -698,6 +771,7 @@ class ControlNode : public rclcpp::Node{ //our control_node is derived from the 
                 arm.clutch.engaged = false;
                 arm.target_world = arm.T_world_base *
                        forward_kinematics.forward_kinematics_matrix(dh_, q);
+                arm.smoothed_target.reset();
                 publishZero(arm);
                 return;
 
@@ -713,17 +787,17 @@ class ControlNode : public rclcpp::Node{ //our control_node is derived from the 
                                                         rotation_mapping_);
             compute_dls_publisher(arm, q);
             
-            if ((this->now() - arm.last_log).seconds() >= 0.5) {
-                arm.last_log = this->now();
-                
-                const Eigen::Matrix3d R_hand = arm.clutch.C0.block<3,3>(0,0).transpose() * C.block<3,3>(0,0);
-                const Eigen::AngleAxisd hand(R_hand);
-                RCLCPP_INFO(get_logger(),
-                    "%s: dms=%.2f fresh=%d engaged=%d target=(%.3f, %.3f, %.3f) | hand turned %.0f deg about controller axis [%.2f, %.2f, %.2f]",
-                    arm.name.c_str(), dms, fresh, arm.clutch.engaged,
-                    (*arm.target_world)(0,3), (*arm.target_world)(1,3), (*arm.target_world)(2,3),
-                    hand.angle() * 180.0 / M_PI, hand.axis().x(), hand.axis().y(), hand.axis().z());
-            }
+            //if ((this->now() - arm.last_log).seconds() >= 0.5) {
+            //    arm.last_log = this->now();
+            //    
+            //    const Eigen::Matrix3d R_hand = arm.clutch.C0.block<3,3>(0,0).transpose() * C.block<3,3>(0,0);
+            //    const Eigen::AngleAxisd hand(R_hand);
+            //    RCLCPP_INFO(get_logger(),
+            //        "%s: dms=%.2f fresh=%d engaged=%d target=(%.3f, %.3f, %.3f) | hand turned %.0f deg about controller axis [%.2f, %.2f, %.2f]",
+            //        arm.name.c_str(), dms, fresh, arm.clutch.engaged,
+            //        (*arm.target_world)(0,3), (*arm.target_world)(1,3), (*arm.target_world)(2,3),
+            //        hand.angle() * 180.0 / M_PI, hand.axis().x(), hand.axis().y(), hand.axis().z());
+            //}
         }
         //------------------------------------Control loop----------------------------
 
@@ -734,10 +808,7 @@ class ControlNode : public rclcpp::Node{ //our control_node is derived from the 
                     control_timer->cancel();
                     control_timer.reset();
                 }
-                control_timer = this->create_wall_timer(
-                    std::chrono::milliseconds(50),  //200 Hz
-                    [this]() {control_loop();}
-                );
+                control_timer = this->create_wall_timer(CONTROL_PERIOD, [this]() { control_loop(); });
             
         }
 
@@ -752,6 +823,9 @@ class ControlNode : public rclcpp::Node{ //our control_node is derived from the 
                 for (Arm* arm : {&left_arm_, &right_arm_})
                 {
                     arm->target_world.reset();
+                    left_arm_.smoothed_target.reset();                  // add
+                    right_arm_.smoothed_target.reset();         
+                    arm->smoothed_target.reset();
                     arm->last_valid.reset();
                     arm->clutch.engaged = false;
                     arm->trajectory_mode = TrajectoryMode::INACTIVE;
@@ -802,9 +876,21 @@ class ControlNode : public rclcpp::Node{ //our control_node is derived from the 
                         }
 
                         // Follow the joint trajectories. An arm that finished first keeps holding its end point.
-                        if (follow_joint_trajectory(left_arm_,  left_q))  left_arm_.trajectory_mode  = TrajectoryMode::COMPLETED;
-                        if (follow_joint_trajectory(right_arm_, right_q)) right_arm_.trajectory_mode = TrajectoryMode::COMPLETED;
+                        // The arm with the longest move goes first; the other holds still and starts when it is done
+                        const bool left_first = left_arm_.positioning_distance >= right_arm_.positioning_distance;
+                        Arm& first  = left_first ? left_arm_  : right_arm_;
+                        Arm& second = left_first ? right_arm_ : left_arm_;
+                        const TempJoint& first_q  = left_first ? left_q  : right_q;
+                        const TempJoint& second_q = left_first ? right_q : left_q;
 
+                        if (follow_joint_trajectory(first, first_q)) first.trajectory_mode = TrajectoryMode::COMPLETED;
+
+                        if (first.trajectory_mode == TrajectoryMode::COMPLETED) {
+                            if (follow_joint_trajectory(second, second_q)) second.trajectory_mode = TrajectoryMode::COMPLETED;
+                        } else {
+                            second.trajectory_last_tick = this->now();   // clock stays at 0 until it is this arm's turn
+                            publishZero(second);                         // hold still instead of repeating an old command
+                        }
                         if (left_arm_.trajectory_mode  == TrajectoryMode::COMPLETED &&
                             right_arm_.trajectory_mode == TrajectoryMode::COMPLETED)
                         {
@@ -815,7 +901,7 @@ class ControlNode : public rclcpp::Node{ //our control_node is derived from the 
                                 arm->trajectory_mode = TrajectoryMode::INACTIVE;
                             }
                             RCLCPP_INFO(get_logger(), "Both arms are home");
-                            state_manager.set_control_mode(ControlMode::STARTUP);
+                            state_manager.set_control_mode(ControlMode::OPERATION);
                         }
                     break;
                     }
@@ -851,6 +937,14 @@ class ControlNode : public rclcpp::Node{ //our control_node is derived from the 
                         set_gripper(right_arm_, right_arm_.gripper_closed);
                     }
                     right_arm_.prev_trigger = right_trigger_;
+
+                    if (left_trigger_ && !left_arm_.prev_trigger) {
+                        left_arm_.gripper_closed = !left_arm_.gripper_closed;
+                        set_gripper(left_arm_, left_arm_.gripper_closed);
+                    }
+                    left_arm_.prev_trigger = left_trigger_;
+
+                    
                   break;
                 }
             

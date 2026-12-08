@@ -48,7 +48,8 @@ bool PathPlanner::generate_trajectory(const JointArray& q_start, const JointArra
     return true;
 }
 
-double PathPlanner::calculateDuration(const JointArray& q_start, const JointArray& q_end) const
+double PathPlanner::calculateDuration(const JointArray& q_start, const JointArray& q_end,
+                                      std::size_t joint_count) const
 {
     // Rest-to-rest 7th order polynomial over distance D in time T:
     //   peak |q_dot|  = 35/16         * D / T
@@ -57,7 +58,7 @@ double PathPlanner::calculateDuration(const JointArray& q_start, const JointArra
     const double PEAK_ACC_FACTOR = 84.0 * std::sqrt(5.0) / 25.0;
 
     double duration = min_duration_;
-    for (std::size_t i = 0; i < UR5E_DOF; ++i) {
+    for (std::size_t i = 0; i < std::min(joint_count, UR5E_DOF); ++i) {
         const double distance = std::fabs(q_end[i] - q_start[i]);
         const double t_vel = PEAK_VEL_FACTOR * distance / max_joint_velocity_;
         const double t_acc = std::sqrt(PEAK_ACC_FACTOR * distance / max_joint_acceleration_);

@@ -2,6 +2,7 @@
 build/
 log/
 install/
+rosbags/
 
 # Colcon metadata
 .colcon/
@@ -21,6 +22,8 @@ __pycache__/
 *.swp
 *.swo
 *~
+
+rosbag/
 
 # Agent files
 AGENTS.md
